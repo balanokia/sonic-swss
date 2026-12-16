@@ -35,6 +35,33 @@ static std::string getIpOnly(const std::string &ip_prefix)
     return pos == std::string::npos ? ip_prefix : ip_prefix.substr(0, pos);
 }
 
+static inline bool vrrpReadProtoDownSysfs(
+    const char *ifname, bool &proto_down)
+{
+    std::string path = "/sys/class/net/" + std::string(ifname) + "/proto_down";
+    std::ifstream fp(path);
+    std::string value;
+
+    if (!fp.is_open() || !std::getline(fp, value))
+    {
+        SWSS_LOG_DEBUG("Drop RTM_NEWLINK for disappearing interface %s: "
+                       "unable to read %s", ifname, path.c_str());
+        return false;
+    }
+
+    if (value != "0" && value != "1")
+    {
+        SWSS_LOG_ERROR("Invalid protodown value '%s' for interface %s",
+                       value.c_str(), ifname);
+        return false;
+    }
+
+    proto_down = value == "1";
+    SWSS_LOG_DEBUG("protodown-read if=%s value=%d",
+                   ifname, (int)proto_down);
+    return true;
+}
+
 
 VrrpSync::VrrpSync(RedisPipeline *pipelineAppDB, DBConnector* cfgDb) :
     m_vrrpTable(pipelineAppDB, APP_VRRP_TABLE_NAME),
@@ -98,25 +125,6 @@ string VrrpSync::VrrpIfindexToName(int ifindex)
     return string(ifname);
 }
 
-void VrrpSync::WriteToFile(const string& file, const string& value)
-{
-    FILE *pFile;
-
-    pFile = fopen(file.c_str(), "w");
-
-    if (pFile != NULL)
-    {
-        fputs(value.c_str(), pFile);
-        fclose(pFile);
-        SWSS_LOG_DEBUG("Updated the %s file with %s", file.c_str(), value.c_str());
-    }
-    else
-    {
-        SWSS_LOG_ERROR("Failed to open the %s file", file.c_str());
-    }
-
-}
-
 string VrrpSync::ReadLineFromFile(const string file, bool *exists)
 {
     ifstream fp(file);
@@ -139,26 +147,7 @@ string VrrpSync::ReadLineFromFile(const string file, bool *exists)
 }
 
 
-void VrrpSync::VrrpUpdateNetdevFlags(string &ifname, int afi)
-{
-    string path;
-    string sysctlValue;
-    string afi_str = (afi == AF_INET6)? "ipv6": "ipv4";
-
-    path = "/proc/sys/net/" + afi_str + "/conf/" + ifname + "/rp_filter";
-    sysctlValue = "2";
-    WriteToFile(path, sysctlValue);
-
-    path = "/proc/sys/net/" + afi_str + "/conf/" + ifname + "/arp_announce";
-    sysctlValue = "2";
-    WriteToFile(path, sysctlValue);
-
-    path = "/proc/sys/net/" + afi_str + "/conf/" + ifname + "/accept_local";
-    sysctlValue = "1";
-    WriteToFile(path, sysctlValue);
-}
-
-void VrrpSync::VrrpLinkProcess(int ifindex, string &ifname, string &parent_ifname, int afi, string vmac, unsigned int if_state, bool is_del)
+void VrrpSync::VrrpLinkProcess(int ifindex, string &ifname, string &parent_ifname, int afi, string vmac, unsigned int if_state, bool is_del, bool proto_down)
 {
     int key;
     std::unordered_map<int, vrrpmacip>::iterator it_if;
@@ -166,22 +155,28 @@ void VrrpSync::VrrpLinkProcess(int ifindex, string &ifname, string &parent_ifnam
     std::string vip;
     vrrpmacip local;    
     bool up;
+    bool was_active;
     int vip_afi;
     size_t  found;
 
     key = ifindex;
 
+    was_active = m_vrrpinfo[key].active;
     m_vrrpinfo[key].if_state = if_state;
     m_vrrpinfo[key].ifname = ifname;
     m_vrrpinfo[key].parent_ifname = parent_ifname;
     m_vrrpinfo[key].vmac = vmac;
 
 
-    up = ((m_vrrpinfo[key].if_state & IFF_UP) && 
-          (m_vrrpinfo[key].if_state & IFF_RUNNING) && 
-          (m_vrrpinfo[key].if_state & IFF_LOWER_UP))? true: false;
-    
-    VrrpUpdateNetdevFlags(parent_ifname, afi);
+    bool up_from_flags = ((m_vrrpinfo[key].if_state & IFF_UP) &&
+          (m_vrrpinfo[key].if_state & IFF_RUNNING) &&
+          (m_vrrpinfo[key].if_state & IFF_LOWER_UP)) ? true : false;
+
+    up = (!is_del) && up_from_flags && (!proto_down);
+    m_vrrpinfo[key].active = up;
+
+    if (was_active == up)
+        return;
 
     for(it_ip = m_vrrpinfo[key].m_vip.begin(); it_ip != m_vrrpinfo[key].m_vip.end(); ++it_ip)
     {
@@ -192,7 +187,7 @@ void VrrpSync::VrrpLinkProcess(int ifindex, string &ifname, string &parent_ifnam
         else
             vip_afi = AF_INET6;
 
-        VrrpDbUpdate(ifname, key, m_vrrpinfo[key].parent_ifname, vip_afi, vip, m_vrrpinfo[key].vmac, up? false: true);
+        VrrpDbUpdate(ifname, key, m_vrrpinfo[key].parent_ifname, vip_afi, vip, m_vrrpinfo[key].vmac, !up);
     }
 
 }
@@ -200,28 +195,21 @@ void VrrpSync::VrrpLinkProcess(int ifindex, string &ifname, string &parent_ifnam
 
 void VrrpSync::VrrpAddrUp(int ifindex, string &ifname, int afi, string &vip)
 {
-    //int run_cmd_with_shell = 0;
     int key;
     string redis_key;
-    bool up;    
     string cmd, res;
     //int ret;
     string afi_str = (afi == AF_INET6)? "-6": "";
     
     key = ifindex;
 
-    m_vrrpinfo[key].m_vip.insert(vip);
+    bool inserted = m_vrrpinfo[key].m_vip.insert(vip).second;
 
-    up = ((m_vrrpinfo[key].if_state & IFF_UP) && 
-          (m_vrrpinfo[key].if_state & IFF_RUNNING) && 
-          (m_vrrpinfo[key].if_state & IFF_LOWER_UP))? true: false;
-
-    if (!up)
+    if (!inserted || !m_vrrpinfo[key].active)
         return;
 
     VrrpDbUpdate(ifname, key, m_vrrpinfo[key].parent_ifname, afi, vip, m_vrrpinfo[key].vmac, false);
-
-    VrrpUpdateVipNbr(ifname, m_vrrpinfo[key].parent_ifname, afi, vip, true);
+    VrrpUpdateVipNbr(ifname, m_vrrpinfo[key].parent_ifname, afi, vip);
     
 }
 
@@ -233,13 +221,18 @@ void VrrpSync::VrrpAddrDown(int ifindex, string &ifname, int afi, string &vip)
 
     key = ifindex;
 
-    if (m_vrrpinfo[key].m_vip.find(vip) == m_vrrpinfo[key].m_vip.end())
+    auto state_it = m_vrrpinfo.find(key);
+    if (state_it == m_vrrpinfo.end())
         return;
 
-    VrrpDbUpdate(ifname, key, m_vrrpinfo[key].parent_ifname, afi, vip, m_vrrpinfo[key].vmac, true);
+    auto &state = state_it->second;
+    auto vip_it = state.m_vip.find(vip);
+    if (vip_it == state.m_vip.end())
+        return;
 
-    m_vrrpinfo[key].m_vip.erase(vip);    
-
+    if (state.active)
+        VrrpDbUpdate(ifname, key, state.parent_ifname, afi, vip, state.vmac, true);
+    state.m_vip.erase(vip_it);
 }
 
 bool VrrpSync::getSystemMac(string& mac)
@@ -265,7 +258,6 @@ bool VrrpSync::getSystemMac(string& mac)
 
 bool VrrpSync::getAutoIPv6LL(const string& ifname, string& ipv6ll)
 {
-    // std::stringstream cmd;
     std::string mac;
     int idx;
     uint8_t ll_addr[6];
@@ -324,41 +316,7 @@ bool VrrpSync::getAutoIPv6LL(const string& ifname, string& ipv6ll)
     return true;
 }
 
-bool VrrpSync::isAutoGeneratedIPv6LL(const string& vip, const string& ifname)
-{
-    if (vip.compare(0, strlen("fe80"), "fe80"))
-    {
-        return false;
-    }
-
-    /*Check if ll matches with IPv6 LL generated from system mac*/
-    string systemIntf = "eth0";
-    string systemIPv6LL;
-    if (getAutoIPv6LL(systemIntf, systemIPv6LL) == false)
-    {
-        SWSS_LOG_ERROR("Failed to get System mac");
-    }
-
-    /*Check if ll matches with IPv6 LL generated from interface mac
-     * This is necessary since in case of MCLAG, 
-     * Vlan mac changes to Active node System MAC*/
-    string intfIPv6LL;
-    if (getAutoIPv6LL(ifname, intfIPv6LL) == false)
-    {
-        SWSS_LOG_ERROR("Failed to get Interface MAC");
-    }
-
-    SWSS_LOG_NOTICE("VIP: %s Auto System LL %s, Auto Intf LL: %s",
-            vip.c_str(), systemIPv6LL.c_str(), intfIPv6LL.c_str());
-
-    if ((systemIPv6LL == vip) || (intfIPv6LL == vip))
-        return true;
-
-    return false;
-}
-
-
-void VrrpSync::VrrpUpdateNbr(string &ifname, int afi, string &vip, string &op)
+void VrrpSync::VrrpUpdateNbr(string &ifname, int afi, string &vip)
 {
     string cmd, res;
     int ret;
@@ -375,12 +333,10 @@ void VrrpSync::VrrpUpdateNbr(string &ifname, int afi, string &vip, string &op)
 }
 
 
-void VrrpSync::VrrpUpdateVipNbr(string &macVlanIf, string &ifname, int afi, string &vip, bool del)
+void VrrpSync::VrrpUpdateVipNbr(string &macVlanIf, string &ifname, int afi, string &vip)
 {
-    string op = del? "del": "replace";
-
-    VrrpUpdateNbr(ifname, afi, vip, op);
-    VrrpUpdateNbr(macVlanIf, afi, vip, op);
+    VrrpUpdateNbr(ifname, afi, vip);
+    VrrpUpdateNbr(macVlanIf, afi, vip);
 }
 
 
@@ -393,13 +349,7 @@ void VrrpSync::VrrpDbUpdate(string &macVlanIf, int ifindex, string &ifname, int 
 
     if (afi == AF_INET6)
     {
-        len = "/128";        
-        if (isAutoGeneratedIPv6LL(vip, ifname))
-        {
-            SWSS_LOG_DEBUG("Skip adding autogenerated IPv6 LL ifname: %s, VIP: %s",
-                    macVlanIf.c_str(), vip.c_str());
-            return;
-        }
+        len = "/128";
     }
     else
     {
@@ -479,19 +429,24 @@ void VrrpSync::onMsg(int nlmsg_type, struct nl_object *obj)
             parent_ifname = VrrpIfindexToName(l_link);            
             
             if_flags = rtnl_link_get_flags(link);
+            bool proto_down = false;
+            if (!vrrpReadProtoDownSysfs(ifname, proto_down))
+            {
+                return;
+            }
             
             nl_addr2str(rtnl_link_get_addr(link), macstr, MAX_ADDR_SIZE);
 
             std::string if_name(ifname);
             std::string mac_val(macstr);            
 
-            VrrpLinkProcess(ifindex, if_name, parent_ifname, afi, mac_val, if_flags, false);
+            VrrpLinkProcess(ifindex, if_name, parent_ifname, afi, mac_val, if_flags, false, proto_down);
             m_netLinkOnMsgLinkNewUse++;
             m_netLinkOnMsgUse++;
 
-            SWSS_LOG_NOTICE("RTM_NEWLINK[%u/%u] ifname: %s, if_flags = %d, mac = %s, l_link = %d", 
+            SWSS_LOG_NOTICE("RTM_NEWLINK[%u/%u] ifname: %s, if_flags = %d, proto_down=%d, mac = %s, l_link = %d",
                             m_netLinkOnMsgLinkNew, m_netLinkOnMsgLinkNewUse,
-                            ifname ? ifname: nil, if_flags, macstr, l_link);
+                            ifname ? ifname: nil, if_flags, (int)proto_down, macstr, l_link);
             
             break;
         }
@@ -526,7 +481,8 @@ void VrrpSync::onMsg(int nlmsg_type, struct nl_object *obj)
             std::string if_name(ifname);
             std::string mac_val(macstr);   
 
-            VrrpLinkProcess(ifindex, if_name, parent_ifname, afi, mac_val, if_flags, true);           
+            VrrpLinkProcess(ifindex, if_name, parent_ifname, afi, mac_val, if_flags, true, true);
+            m_vrrpinfo.erase(ifindex);
             m_netLinkOnMsgLinkDelUse++;
             m_netLinkOnMsgUse++;
 
@@ -542,7 +498,6 @@ void VrrpSync::onMsg(int nlmsg_type, struct nl_object *obj)
             m_netLinkOnMsgAddrAdd++;
 
             addr = (struct rtnl_addr *)obj;
-            // ifname = rtnl_addr_get_label(addr);
             ifindex = rtnl_addr_get_ifindex(addr); 
             afi = rtnl_addr_get_family(addr);
 
@@ -557,15 +512,26 @@ void VrrpSync::onMsg(int nlmsg_type, struct nl_object *obj)
                                 m_netLinkOnMsgAddrAdd, m_netLinkOnMsgAddrAddUse,
                                 ifname ? ifname: nil);
                 */
-                return;        
+                return;
             }
-            
+
             local = rtnl_addr_get_local(addr);
 
-            if (NULL != local) 
+            if (NULL != local)
             {
+                if (afi == AF_INET6 &&
+                    IN6_IS_ADDR_LINKLOCAL(
+                        static_cast<const struct in6_addr *>(
+                            nl_addr_get_binary_addr(local))))
+                {
+                    nl_addr2str(local, addr_str, MAX_ADDR_SIZE);
+                    SWSS_LOG_NOTICE("Skip unsupported IPv6 link-local VRRP address ifname: %s, address: %s",
+                                    ifname ? ifname : nil, addr_str);
+                    break;
+                }
+
                 nl_addr2str(local, addr_str, MAX_ADDR_SIZE);
-                std::string vip_str(addr_str);   
+                std::string vip_str(addr_str);
 
                 m_netLinkOnMsgAddrAddUse++;
                 m_netLinkOnMsgUse++;
@@ -583,7 +549,6 @@ void VrrpSync::onMsg(int nlmsg_type, struct nl_object *obj)
         {
             m_netLinkOnMsgAddrDel++;
             addr = (struct rtnl_addr *)obj;
-            // ifname = rtnl_addr_get_label(addr);
             ifindex = rtnl_addr_get_ifindex(addr);                        
             afi = rtnl_addr_get_family(addr);
             
@@ -605,6 +570,17 @@ void VrrpSync::onMsg(int nlmsg_type, struct nl_object *obj)
 
             if (NULL != local)
             {
+                if (afi == AF_INET6 &&
+                    IN6_IS_ADDR_LINKLOCAL(
+                        static_cast<const struct in6_addr *>(
+                            nl_addr_get_binary_addr(local))))
+                {
+                    nl_addr2str(local, addr_str, MAX_ADDR_SIZE);
+                    SWSS_LOG_NOTICE("Skip unsupported IPv6 link-local VRRP address ifname: %s, address: %s",
+                                    ifname ? ifname : nil, addr_str);
+                    break;
+                }
+
                 nl_addr2str(local, addr_str, MAX_ADDR_SIZE);
                 std::string vip_str(addr_str);                  
 
